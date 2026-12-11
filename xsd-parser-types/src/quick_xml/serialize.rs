@@ -19,7 +19,7 @@ use quick_xml::{
 use crate::misc::{Namespace, NamespacePrefix};
 use crate::xml::QName;
 
-use super::{Error, ErrorKind, RawByteStr};
+use super::{Error, ErrorKind};
 
 /// Namespace of an element as determined by the parent of the element.
 #[derive(Default, Debug, Clone, Eq, PartialEq)]
@@ -509,13 +509,6 @@ where
                         })
                     }
                     Ok(Some(data)) => {
-                        if data.contains("]]>") {
-                            return Some(Err(ErrorKind::InvalidData(RawByteStr::from_slice(
-                                data.as_bytes(),
-                            ))
-                            .into()));
-                        }
-
                         let name = name.map(|name| helper.element_name(name, &namespace));
                         *self = Self::Data { name, data };
 
@@ -2457,5 +2450,20 @@ mod tests {
             1.5_f64.serialize_bytes(&mut helper).unwrap().as_deref(),
             Some("1.5")
         );
+    }
+
+    #[test]
+    fn content_serializer_escapes_cdata_end_sequence() {
+        use super::super::{DeserializeSync, SliceReader};
+
+        let value = String::from("a]]>b");
+        let mut writer = Writer::new(Vec::new());
+        value.serialize("Text", &mut writer).unwrap();
+
+        let xml = String::from_utf8(writer.into_inner()).unwrap();
+        assert_eq!(xml, "<Text>a]]&gt;b</Text>");
+
+        let parsed = String::deserialize(&mut SliceReader::new(&xml)).unwrap();
+        assert_eq!(parsed, value);
     }
 }

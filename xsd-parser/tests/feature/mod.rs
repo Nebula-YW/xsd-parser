@@ -12,6 +12,7 @@ mod attribute;
 mod boolean_lexical_space;
 mod build_in;
 mod build_in_override;
+mod cdata_end_in_text;
 mod chameleon_include;
 mod choice;
 mod choice_flatten_content;
