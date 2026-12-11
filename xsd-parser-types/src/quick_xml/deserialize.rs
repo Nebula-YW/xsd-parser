@@ -1457,6 +1457,21 @@ where
 
         None
     }
+
+    fn handle_trailing_event(event: Event<'_>) -> Result<bool, Error> {
+        match event {
+            Event::Eof => Ok(true),
+            Event::Comment(_) | Event::PI(_) => Ok(false),
+            Event::Text(text)
+                if text
+                    .bytes()
+                    .all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n')) =>
+            {
+                Ok(false)
+            }
+            event => Err(ErrorKind::UnexpectedEvent(event.into_owned()).into()),
+        }
+    }
 }
 
 impl<'de, T, R> DeserializeImpl<'_, 'de, T, R>
@@ -1465,10 +1480,18 @@ where
     R: XmlReaderSync<'de>,
 {
     fn deserialize_sync(&mut self) -> Result<T, Error> {
-        loop {
+        let data = loop {
             let event = self.reader.read_event()?;
 
             if let Some(data) = self.handle_event(event)? {
+                break data;
+            }
+        };
+
+        loop {
+            let event = self.reader.read_event()?;
+
+            if Self::handle_trailing_event(event)? {
                 return Ok(data);
             }
         }
@@ -1481,10 +1504,18 @@ where
     R: super::XmlReaderAsync<'de>,
 {
     async fn deserialize_async(&mut self) -> Result<T, Error> {
-        loop {
+        let data = loop {
             let event = self.reader.read_event_async().await?;
 
             if let Some(data) = self.handle_event(event)? {
+                break data;
+            }
+        };
+
+        loop {
+            let event = self.reader.read_event_async().await?;
+
+            if Self::handle_trailing_event(event)? {
                 return Ok(data);
             }
         }
@@ -1748,5 +1779,52 @@ mod tests {
         assert!(!helper.check_start_tag_name(&tag("a"), Some(b"T"), b"a"));
         assert!(helper.check_start_tag_name(&tag("a"), Some(b"O"), b"a"));
         assert!(helper.check_start_tag_name(&tag("a"), None, b"a"));
+    }
+
+    #[test]
+    fn deserialize_sync_validates_trailing_events() {
+        use super::super::SliceReader;
+
+        let val = String::deserialize(&mut SliceReader::new(
+            "<root>ok</root> \t\r\n<!-- c --><?pi x?> ",
+        ))
+        .unwrap();
+        assert_eq!(val, "ok");
+
+        for xml in [
+            "<root/><extra/>",
+            "<root>ok</root><extra/>",
+            "<root>ok</root>trailing",
+            "<root/><![CDATA[x]]>",
+            "<root/><?xml version=\"1.0\"?>",
+        ] {
+            let err = String::deserialize(&mut SliceReader::new(xml)).unwrap_err();
+            assert!(
+                matches!(err.kind, ErrorKind::UnexpectedEvent(_)),
+                "input {xml:?}: unexpected error {err:?}"
+            );
+        }
+    }
+
+    #[cfg(feature = "async")]
+    #[test]
+    fn deserialize_async_validates_trailing_events() {
+        use super::super::SliceReader;
+
+        let val = futures::executor::block_on(String::deserialize_async(&mut SliceReader::new(
+            "<root>ok</root> <!-- c --> <?pi x?> ",
+        )))
+        .unwrap();
+        assert_eq!(val, "ok");
+
+        for xml in ["<root/><extra/>", "<root>ok</root>trailing"] {
+            let err =
+                futures::executor::block_on(String::deserialize_async(&mut SliceReader::new(xml)))
+                    .unwrap_err();
+            assert!(
+                matches!(err.kind, ErrorKind::UnexpectedEvent(_)),
+                "input {xml:?}: unexpected error {err:?}"
+            );
+        }
     }
 }
