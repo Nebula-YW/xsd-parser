@@ -479,6 +479,14 @@ where
 ///
 /// This is usually implemented for simple types like numbers, strings or enums.
 pub trait DeserializeBytes: Sized {
+    /// Whether leading and trailing ASCII whitespace should be preserved when
+    /// deserializing element text content via [`ContentDeserializer`].
+    ///
+    /// Defaults to `false` so numeric, boolean, list, and generated enum types
+    /// remain tolerant of surrounding indentation. [`String`] overrides this to
+    /// `true` to match `xs:string` (`whiteSpace="preserve"`).
+    const PRESERVE_WHITESPACE: bool = false;
+
     /// Try to deserialize the type from bytes.
     ///
     /// This is used to deserialize the type from attributes or raw element
@@ -530,13 +538,19 @@ impl WithDeserializerFromBytes for bool {}
 
 /// Marker trait used to automatically implement [`DeserializeBytes`] for any
 /// type that implements [`FromStr`].
-pub trait DeserializeBytesFromStr: FromStr {}
+pub trait DeserializeBytesFromStr: FromStr {
+    /// Whether leading and trailing ASCII whitespace should be preserved when
+    /// deserializing element text content via [`ContentDeserializer`].
+    const PRESERVE_WHITESPACE: bool = false;
+}
 
 impl<X> DeserializeBytes for X
 where
     X: DeserializeBytesFromStr,
     X::Err: std::error::Error + Send + Sync + 'static,
 {
+    const PRESERVE_WHITESPACE: bool = X::PRESERVE_WHITESPACE;
+
     fn deserialize_bytes(helper: &mut DeserializeHelper, bytes: &[u8]) -> Result<Self, Error> {
         let s = from_utf8(bytes).map_err(Error::from)?;
 
@@ -555,7 +569,9 @@ where
     }
 }
 
-impl DeserializeBytesFromStr for String {}
+impl DeserializeBytesFromStr for String {
+    const PRESERVE_WHITESPACE: bool = true;
+}
 
 impl DeserializeBytesFromStr for u8 {}
 impl DeserializeBytesFromStr for u16 {}
@@ -707,7 +723,13 @@ where
     }
 
     fn finish(self, helper: &mut DeserializeHelper) -> Result<T, Error> {
-        T::deserialize_bytes(helper, self.data.as_bytes().trim_ascii())
+        let bytes = if T::PRESERVE_WHITESPACE {
+            self.data.as_bytes()
+        } else {
+            self.data.as_bytes().trim_ascii()
+        };
+
+        T::deserialize_bytes(helper, bytes)
     }
 }
 
@@ -1748,5 +1770,22 @@ mod tests {
         assert!(!helper.check_start_tag_name(&tag("a"), Some(b"T"), b"a"));
         assert!(helper.check_start_tag_name(&tag("a"), Some(b"O"), b"a"));
         assert!(helper.check_start_tag_name(&tag("a"), None, b"a"));
+    }
+
+    #[test]
+    fn content_deserializer_preserves_string_whitespace_and_trims_numbers() {
+        use super::super::SliceReader;
+
+        let s = String::deserialize(&mut SliceReader::new("<t>  padded\n  value  </t>")).unwrap();
+        assert_eq!(s, "  padded\n  value  ");
+
+        let spaces = String::deserialize(&mut SliceReader::new("<t>   </t>")).unwrap();
+        assert_eq!(spaces, "   ");
+
+        let n = i32::deserialize(&mut SliceReader::new("<n>\n  42  \n</n>")).unwrap();
+        assert_eq!(n, 42);
+
+        let b = bool::deserialize(&mut SliceReader::new("<b>  true  </b>")).unwrap();
+        assert!(b);
     }
 }
