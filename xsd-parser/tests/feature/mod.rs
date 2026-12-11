@@ -114,6 +114,7 @@ mod substitution_group;
 mod substitution_group_member_type;
 mod substitution_group_nillable;
 mod substitution_group_typeless_members;
+mod trailing_content;
 mod trailing_underscore_group;
 mod tuple_with_complex;
 mod tuple_with_integer;

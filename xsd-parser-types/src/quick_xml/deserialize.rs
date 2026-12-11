@@ -1453,6 +1453,21 @@ where
 
         None
     }
+
+    fn handle_trailing_event(event: Event<'_>) -> Result<bool, Error> {
+        match event {
+            Event::Eof => Ok(true),
+            Event::Comment(_) | Event::PI(_) => Ok(false),
+            Event::Text(text)
+                if text
+                    .bytes()
+                    .all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n')) =>
+            {
+                Ok(false)
+            }
+            event => Err(ErrorKind::UnexpectedEvent(event.into_owned()).into()),
+        }
+    }
 }
 
 impl<'de, T, R> DeserializeImpl<'_, 'de, T, R>
@@ -1461,10 +1476,18 @@ where
     R: XmlReaderSync<'de>,
 {
     fn deserialize_sync(&mut self) -> Result<T, Error> {
-        loop {
+        let data = loop {
             let event = self.reader.read_event()?;
 
             if let Some(data) = self.handle_event(event)? {
+                break data;
+            }
+        };
+
+        loop {
+            let event = self.reader.read_event()?;
+
+            if Self::handle_trailing_event(event)? {
                 return Ok(data);
             }
         }
@@ -1477,10 +1500,18 @@ where
     R: super::XmlReaderAsync<'de>,
 {
     async fn deserialize_async(&mut self) -> Result<T, Error> {
-        loop {
+        let data = loop {
             let event = self.reader.read_event_async().await?;
 
             if let Some(data) = self.handle_event(event)? {
+                break data;
+            }
+        };
+
+        loop {
+            let event = self.reader.read_event_async().await?;
+
+            if Self::handle_trailing_event(event)? {
                 return Ok(data);
             }
         }
@@ -1818,5 +1849,140 @@ mod tests {
             ),
             "unexpected error: {err:?}"
         );
+    }
+
+    #[test]
+    fn deserialize_sync_validates_trailing_events() {
+        use super::super::SliceReader;
+
+        let val = String::deserialize(&mut SliceReader::new(
+            "<root>ok</root> \t\r\n<!-- c --><?pi x?> ",
+        ))
+        .unwrap();
+        assert_eq!(val, "ok");
+
+        for xml in [
+            "<root/><extra/>",
+            "<root>ok</root><extra/>",
+            "<root>ok</root>trailing",
+            "<root/><![CDATA[x]]>",
+            "<root/><?xml version=\"1.0\"?>",
+        ] {
+            let err = String::deserialize(&mut SliceReader::new(xml)).unwrap_err();
+            assert!(
+                matches!(err.kind, ErrorKind::UnexpectedEvent(_)),
+                "input {xml:?}: unexpected error {err:?}"
+            );
+        }
+    }
+
+    #[cfg(feature = "async")]
+    #[test]
+    fn deserialize_async_validates_trailing_events() {
+        use super::super::SliceReader;
+
+        let val = futures::executor::block_on(String::deserialize_async(&mut SliceReader::new(
+            "<root>ok</root> <!-- c --> <?pi x?> ",
+        )))
+        .unwrap();
+        assert_eq!(val, "ok");
+
+        for xml in ["<root/><extra/>", "<root>ok</root>trailing"] {
+            let err =
+                futures::executor::block_on(String::deserialize_async(&mut SliceReader::new(xml)))
+                    .unwrap_err();
+            assert!(
+                matches!(err.kind, ErrorKind::UnexpectedEvent(_)),
+                "input {xml:?}: unexpected error {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "read past the end")]
+    fn eof_yielding_root_triggers_second_eof_read() {
+        use std::mem::replace;
+
+        use super::super::SliceReader;
+
+        #[derive(Debug)]
+        struct EofRoot;
+
+        #[derive(Debug)]
+        struct EofRootDeserializer;
+
+        impl WithDeserializer for EofRoot {
+            type Deserializer = EofRootDeserializer;
+        }
+
+        impl<'de> Deserializer<'de, EofRoot> for EofRootDeserializer {
+            fn init(
+                _helper: &mut DeserializeHelper,
+                event: Event<'de>,
+            ) -> DeserializerResult<'de, EofRoot> {
+                match event {
+                    Event::Eof => Ok(DeserializerOutput {
+                        artifact: DeserializerArtifact::Data(EofRoot),
+                        event: DeserializerEvent::None,
+                        allow_any: false,
+                    }),
+                    _ => Ok(DeserializerOutput {
+                        artifact: DeserializerArtifact::Deserializer(Self),
+                        event: DeserializerEvent::None,
+                        allow_any: false,
+                    }),
+                }
+            }
+
+            fn next(
+                self,
+                _helper: &mut DeserializeHelper,
+                event: Event<'de>,
+            ) -> DeserializerResult<'de, EofRoot> {
+                match event {
+                    Event::Eof => Ok(DeserializerOutput {
+                        artifact: DeserializerArtifact::Data(EofRoot),
+                        event: DeserializerEvent::None,
+                        allow_any: false,
+                    }),
+                    _ => Ok(DeserializerOutput {
+                        artifact: DeserializerArtifact::Deserializer(self),
+                        event: DeserializerEvent::None,
+                        allow_any: false,
+                    }),
+                }
+            }
+
+            fn finish(self, _helper: &mut DeserializeHelper) -> Result<EofRoot, Error> {
+                Ok(EofRoot)
+            }
+        }
+
+        struct EofOnceReader<'a> {
+            inner: SliceReader<'a>,
+            eof_seen: bool,
+        }
+
+        impl XmlReader for EofOnceReader<'_> {
+            fn extend_error(&self, error: Error) -> Error {
+                self.inner.extend_error(error)
+            }
+        }
+
+        impl<'a> XmlReaderSync<'a> for EofOnceReader<'a> {
+            fn read_event(&mut self) -> Result<Event<'a>, Error> {
+                let event = self.inner.read_event()?;
+                if matches!(event, Event::Eof) {
+                    assert!(!replace(&mut self.eof_seen, true), "read past the end");
+                }
+                Ok(event)
+            }
+        }
+
+        let mut reader = EofOnceReader {
+            inner: SliceReader::new("<a/>"),
+            eof_seen: false,
+        };
+        EofRoot::deserialize(&mut reader).unwrap();
     }
 }
