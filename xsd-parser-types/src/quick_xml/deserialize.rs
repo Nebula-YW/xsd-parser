@@ -1827,4 +1827,92 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    #[should_panic(expected = "read past the end")]
+    fn eof_yielding_root_triggers_second_eof_read() {
+        use std::mem::replace;
+
+        use super::super::SliceReader;
+
+        #[derive(Debug)]
+        struct EofRoot;
+
+        #[derive(Debug)]
+        struct EofRootDeserializer;
+
+        impl WithDeserializer for EofRoot {
+            type Deserializer = EofRootDeserializer;
+        }
+
+        impl<'de> Deserializer<'de, EofRoot> for EofRootDeserializer {
+            fn init(
+                _helper: &mut DeserializeHelper,
+                event: Event<'de>,
+            ) -> DeserializerResult<'de, EofRoot> {
+                match event {
+                    Event::Eof => Ok(DeserializerOutput {
+                        artifact: DeserializerArtifact::Data(EofRoot),
+                        event: DeserializerEvent::None,
+                        allow_any: false,
+                    }),
+                    _ => Ok(DeserializerOutput {
+                        artifact: DeserializerArtifact::Deserializer(Self),
+                        event: DeserializerEvent::None,
+                        allow_any: false,
+                    }),
+                }
+            }
+
+            fn next(
+                self,
+                _helper: &mut DeserializeHelper,
+                event: Event<'de>,
+            ) -> DeserializerResult<'de, EofRoot> {
+                match event {
+                    Event::Eof => Ok(DeserializerOutput {
+                        artifact: DeserializerArtifact::Data(EofRoot),
+                        event: DeserializerEvent::None,
+                        allow_any: false,
+                    }),
+                    _ => Ok(DeserializerOutput {
+                        artifact: DeserializerArtifact::Deserializer(self),
+                        event: DeserializerEvent::None,
+                        allow_any: false,
+                    }),
+                }
+            }
+
+            fn finish(self, _helper: &mut DeserializeHelper) -> Result<EofRoot, Error> {
+                Ok(EofRoot)
+            }
+        }
+
+        struct EofOnceReader<'a> {
+            inner: SliceReader<'a>,
+            eof_seen: bool,
+        }
+
+        impl XmlReader for EofOnceReader<'_> {
+            fn extend_error(&self, error: Error) -> Error {
+                self.inner.extend_error(error)
+            }
+        }
+
+        impl<'a> XmlReaderSync<'a> for EofOnceReader<'a> {
+            fn read_event(&mut self) -> Result<Event<'a>, Error> {
+                let event = self.inner.read_event()?;
+                if matches!(event, Event::Eof) {
+                    assert!(!replace(&mut self.eof_seen, true), "read past the end");
+                }
+                Ok(event)
+            }
+        }
+
+        let mut reader = EofOnceReader {
+            inner: SliceReader::new("<a/>"),
+            eof_seen: false,
+        };
+        EofRoot::deserialize(&mut reader).unwrap();
+    }
 }
